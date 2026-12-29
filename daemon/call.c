@@ -5384,13 +5384,14 @@ static void __call_cleanup(call_t *c) {
 // rtpe_callhash_lock must be held
 // returns true if call ID was removed
 static bool __remove_call_id_from_hash(str *callid, call_t *c) {
+	str *id_ht;
 	call_t *call_ht = NULL;
-	t_hash_table_steal_extended(rtpe_callhash, callid, NULL, &call_ht);
+	t_hash_table_steal_extended(rtpe_callhash, callid, &id_ht, &call_ht);
 	if (!call_ht)
 		return false;
 	if (call_ht == c)
 		return true;
-	t_hash_table_insert(rtpe_callhash, &call_ht->callid, call_ht);
+	t_hash_table_insert(rtpe_callhash, id_ht, call_ht);
 	return false;
 }
 
@@ -5400,17 +5401,22 @@ void call_destroy(call_t *c) {
 	GList *k;
 	const rtp_payload_type *rtp_pt;
 
-	if (!c) {
+	if (!c)
 		return;
-	}
 
 	rwlock_lock_w(&rtpe_callhash_lock);
 	bool removed = __remove_call_id_from_hash(&c->callid, c);
-	for (auto_iter(l, c->callid_aliases.head); l; l = l->next) {
-		__auto_type alias = l->data;
+
+	rwlock_lock_w(&c->master_lock);
+
+	while (c->callid_aliases.length) {
+		__auto_type alias = t_queue_pop_head(&c->callid_aliases);
 		if (__remove_call_id_from_hash(alias, c))
 			obj_put(c);
+		memory_arena_str_dup_lw(alias);
 	}
+
+	rwlock_unlock_w(&c->master_lock);
 	rwlock_unlock_w(&rtpe_callhash_lock);
 
 	// if call not found in callhash => previously deleted
@@ -5873,52 +5879,65 @@ call_t *call_get(const str *callid) {
 }
 
 
+// rtpe_callhash_lock must be held in either R or W
+// list of call IDs must be non empty
+// returns all calls with lock and reference held
+// returned list might be shorter if duplicate objects were found
+// return false on error, true with non-empty list on success, true with empty list for retry
+// return queue must be initialised
+// log info and memory arena point to the first call in the list
+bool calls_try_get(call_q *ret, const str_q *call_ids) {
+	for (auto_iter(l, call_ids->head); l; l = l->next) {
+		const str *callid = l->data;
+
+		__auto_type call = t_hash_table_lookup(rtpe_callhash, callid);
+		if (!call) {
+			call_q_unlock_release(ret);
+			return false;
+		}
+
+		// O(n^2)
+		if (t_queue_find(ret, call))
+			continue;
+
+		if (rwlock_trylock_w(&call->master_lock)) {
+			call_q_unlock_release(ret);
+			return true;
+		}
+
+		obj_hold(call);
+		t_queue_push_tail(ret, call);
+	}
+
+	log_info_call(ret->head->data);
+
+	return true;
+}
+
+
 // list of call IDs must be non empty
 // returns all calls with lock and reference held
 // returns empty list on failure
 // returned list might be shorter if duplicate objects were found
-// log info and memory arena point to the first call in the list
-call_q calls_get(const str_q *call_ids) {
-	call_q ret = TYPED_GQUEUE_INIT;
-
+// log info and memory arena point to the returned call
+call_t *calls_get_merge(const str_q *call_ids) {
 	if (!call_ids->length)
-		return ret; // empty queue
+		return NULL;
+
+	g_auto(call_q) calls = TYPED_GQUEUE_INIT;
 
 	while (true) {
-		RWLOCK_R(&rtpe_callhash_lock);
+		RWLOCK_W(&rtpe_callhash_lock);
 
-		for (auto_iter(l, call_ids->head); l; l = l->next) {
-			const str *callid = l->data;
+		if (!calls_try_get(&calls, call_ids))
+			return NULL;
 
-			__auto_type call = t_hash_table_lookup(rtpe_callhash, callid);
-			if (!call)
-				goto err;
+		if (!calls.length)
+			continue; // retry
 
-			// O(n^2)
-			if (t_queue_find(&ret, call))
-				continue;
-
-			if (rwlock_trylock_w(&call->master_lock))
-				goto retry;
-
-			obj_hold(call);
-			t_queue_push_tail(&ret, call);
-		}
-
-		// success
-		break;
-
-retry:
-		call_q_unlock_release(&ret);
+		call_t *ret = calls_merge(&calls);
+		return ret;
 	}
-
-	log_info_call(ret.head->data);
-
-	return ret;
-
-err:
-	call_q_unlock_release(&ret);
-	return ret; // empty queue
 }
 
 
@@ -5929,6 +5948,7 @@ static gboolean fragment_move(str *key, fragment_q *q, void *c) {
 }
 
 // both calls must be locked and a reference held. call2 reference will be released if successful
+// rtpe_callhash_lock must be held in W
 __attribute__((nonnull(1, 2)))
 static bool call_merge(call_t *call, call_t *call2) {
 	if (call == call2) {
@@ -6039,41 +6059,27 @@ static bool call_merge(call_t *call, call_t *call2) {
 	while (call2->callid_aliases.length)
 		t_queue_push_tail(&call->callid_aliases, t_queue_pop_head(&call2->callid_aliases));
 
-	call_q ht_calls = TYPED_GQUEUE_INIT;
-
-	rwlock_lock_w(&rtpe_callhash_lock);
+	int refs = 0;
 
 	for (auto_iter(l, call->callid_aliases.head); l; l = l->next) {
 		str *old_id = l->data;
-		str *id_ht;
-		call_t *call_ht;
-		t_hash_table_steal_extended(rtpe_callhash, old_id, &id_ht, &call_ht);
-		if (call_ht) {
-			if (call_ht != call2) {
-				// already deleted and replace by a different call
-				// (or possibly it's "call")
-				// either way, return it to the table
-				t_hash_table_insert(rtpe_callhash, id_ht, call_ht);
-			}
-			else {
-				// insert a new reference under the old call ID
-				t_hash_table_insert(rtpe_callhash, old_id, obj_get(call));
-				RTPE_GAUGE_DEC(total_sessions);
-				t_queue_push_tail(&ht_calls, call_ht);
-			}
-		} // else: already deleted
+		if (!__remove_call_id_from_hash(old_id, call2))
+			continue;
+		// insert a new reference under the old call ID
+		t_hash_table_insert(rtpe_callhash, old_id, obj_get(call));
+		RTPE_GAUGE_DEC(total_sessions);
+		refs++;
 	}
 
-	rwlock_unlock_w(&rtpe_callhash_lock);
+	obj_put_n(call2, refs);
 
-	while (ht_calls.length)
-		obj_put(t_queue_pop_head(&ht_calls));
-
-	__call_iterator_remove(call2);
 	mqtt_timer_stop(&call2->mqtt_timer);
-	__call_cleanup(call2);
 
 	rwlock_unlock_w(&call2->master_lock);
+
+	__call_iterator_remove(call2);
+	__call_cleanup(call2);
+
 	obj_release(call2);
 
 	call_memory_arena_set(call);
@@ -6084,6 +6090,7 @@ static bool call_merge(call_t *call, call_t *call2) {
 
 // all calls must be unique, locked, with a reference held
 // returns a single merged call on success, with the list having been cleared out
+// rtpe_callhash_lock must be held in W
 call_t *calls_merge(call_q *calls) {
 	__auto_type ret = t_queue_pop_head(calls);
 	if (!ret)

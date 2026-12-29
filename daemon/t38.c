@@ -116,7 +116,7 @@ static int t38_gateway_handler(t38_core_state_t *stat, void *user_data, const ui
 		unsigned int packets = tg->options.fec_span * tg->options.max_ec_entries;
 		if (packets > tg->udptl_ec_out.length)
 			packets = tg->udptl_ec_out.length;
-		unsigned int span = packets / tg->options.max_ec_entries;
+		unsigned int span = tg->options.max_ec_entries ? packets / tg->options.max_ec_entries : 0;
 		if (!span)
 			span = 1;
 		packets = span * tg->options.max_ec_entries; // our own packets we use
@@ -477,8 +477,10 @@ void t38_gateway_start(struct t38_gateway *tg, str_case_value_ht codec_set) {
 
 	// set up our player first
 	media_player_set_sink(tg->pcm_player);
-	if (media_player_setup(tg->pcm_player, &tg->pcm_pt, NULL, codec_set))
+	if (media_player_setup(tg->pcm_player, &tg->pcm_pt, NULL, codec_set)) {
+		media_player_stop(tg->pcm_player);
 		return;
+	}
 
 	// now start our player if we can or should
 	// already running?
@@ -660,7 +662,9 @@ int t38_gateway_input_udptl(struct t38_gateway *tg, const str *buf) {
 			ilog(LOG_DEBUG, "Received secondary IFP packet, len %zu, seq %i", piece.len,
 					seq - 1 - i);
 			up = __make_udptl_packet(&piece, seq - 1 - i);
-			packet_sequencer_insert(&tg->sequencer, &up->p);
+			int dup = packet_sequencer_insert(&tg->sequencer, &up->p);
+			if (dup == -1)
+				__udptl_packet_free(up);
 			up = NULL;
 
 			// can we stop here?
@@ -744,7 +748,9 @@ int t38_gateway_input_udptl(struct t38_gateway *tg, const str *buf) {
 					str rec_str = STR_GS(rec_s);
 					__fec_save(tg, &rec_str, seq_fec);
 					up = __make_udptl_packet(&rec_str, seq_fec);
-					packet_sequencer_insert(&tg->sequencer, &up->p);
+					int dup = packet_sequencer_insert(&tg->sequencer, &up->p);
+					if (dup == -1)
+						__udptl_packet_free(up);
 					up = NULL;
 				}
 

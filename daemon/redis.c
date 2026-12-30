@@ -2158,6 +2158,11 @@ static int redis_decode_media_fields(struct call_media *med, const struct redis_
 	str s;
 	long il;
 
+	if (!redis_hash_get_str(&s, rh, "media_id"))
+		memory_arena_str_cpy_free(&med->media_id, &s);
+	if (!redis_hash_get_str(&s, rh, "label"))
+		memory_arena_str_cpy_free(&med->label, &s);
+
 	if (redis_hash_get_int(&med->ptime, rh, "ptime"))
 		return -1;
 	if (redis_hash_get_int(&med->maxptime, rh, "maxptime"))
@@ -2198,10 +2203,6 @@ static int json_medias(call_t *c, struct redis_list *medias, struct redis_list *
 			return -1;
 		memory_arena_str_cpy_free(&med->type, &s);
 		med->type_id = codec_get_type(&med->type);
-		if (!redis_hash_get_str(&s, rh, "media_id"))
-			memory_arena_str_cpy_free(&med->media_id, &s);
-		if (!redis_hash_get_str(&s, rh, "label"))
-			memory_arena_str_cpy_free(&med->label, &s);
 
 		if (redis_decode_media_fields(med, rh))
 			return -1;
@@ -2477,6 +2478,11 @@ static int json_link_streams(call_t *c, struct redis_list *streams,
 	return 0;
 }
 
+static void json_media_update(struct call_media *med) {
+	if (med->media_id.len)
+		t_hash_table_insert(med->monologue->media_ids, &med->media_id, med);
+}
+
 static int json_link_medias(call_t *c, struct redis_list *medias,
 		struct redis_list *streams, struct redis_list *maps, parser_arg arg)
 {
@@ -2490,8 +2496,7 @@ static int json_link_medias(call_t *c, struct redis_list *medias,
 		if (json_build_em_list(&med->endpoint_maps, c, "maps", i, maps, arg))
 			return -1;
 
-		if (med->media_id.s)
-			t_hash_table_insert(med->monologue->media_ids, &med->media_id, med);
+		json_media_update(med);
 
 		/* find the pair media to subscribe */
 		if (!json_build_list_cb(NULL, c, "media-subscriptions", med->unique_id,
@@ -3832,11 +3837,25 @@ static void snapshot_apply_media_ice(struct call_media *m, const struct redis_ha
 	ice_candidates_free(&cands);
 }
 
+static void snapshot_media_remove(struct call_media *m) {
+	if (!m)
+		return;
+
+	struct call_monologue *ml = m->monologue;
+	if (m->media_id.len) {
+		struct call_media *o = t_hash_table_lookup(ml->media_ids, &m->media_id);
+		if (o == m)
+			t_hash_table_remove(ml->media_ids, &m->media_id);
+	}
+}
+
 static void snapshot_apply_media(call_t *c, struct call_media *m,
 		const struct redis_hash *rh, parser_arg root)
 {
 	int64_t iv;
 	str s;
+
+	snapshot_media_remove(m);
 
 	if (redis_decode_media_fields(m, rh))
 		return;
@@ -3865,6 +3884,8 @@ static void snapshot_apply_media(call_t *c, struct call_media *m,
 	snapshot_apply_media_codecs(m, root);
 
 	snapshot_apply_media_ice(m, rh, root);
+
+	json_media_update(m);
 }
 
 static void snapshot_apply_monologue(struct call_monologue *ml, const struct redis_hash *rh) {
@@ -3904,6 +3925,15 @@ static unsigned int snapshot_medias_len(struct call_monologue *ml, parser_arg ro
 }
 
 static void snapshot_apply_medias(call_t *c, struct call_monologue *ml, parser_arg root) {
+	unsigned int keep = snapshot_medias_len(ml, root);
+	if (keep < ml->medias->len) {
+		for (unsigned int j = keep; j < ml->medias->len; j++) {
+			call_media_stop(ml->medias->pdata[j]);
+			snapshot_media_remove(ml->medias->pdata[j]);
+		}
+		t_ptr_array_set_size(ml->medias, keep);
+	}
+
 	for (unsigned int j = 0; j < ml->medias->len; j++) {
 		struct call_media *m = ml->medias->pdata[j];
 		struct redis_hash rh;
@@ -3920,11 +3950,6 @@ static void snapshot_apply_monologues(struct call_monologue *ml, parser_arg root
 		snapshot_apply_monologue(ml, &rh);
 		redis_hash_destroy(&rh);
 	}
-	unsigned int keep = snapshot_medias_len(ml, root);
-	for (unsigned int j = keep; j < ml->medias->len; j++)
-		call_media_stop(ml->medias->pdata[j]);
-	if (keep < ml->medias->len)
-		t_ptr_array_set_size(ml->medias, keep);
 }
 
 static void snapshot_apply_streams(call_t *c, struct call_monologue *ml, parser_arg root) {

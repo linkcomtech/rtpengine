@@ -275,7 +275,7 @@ void dtmf_trigger_set(struct call_monologue *ml, enum dtmf_trigger_type trigger_
 
 	if (!state) {
 		// Trigger doesn't exist yet. Do we actually want to set a trigger?
-		if (s->len == 0)
+		if (!s || s->len == 0)
 			return; // nothing to do
 
 		// fill in a new entry
@@ -289,7 +289,7 @@ void dtmf_trigger_set(struct call_monologue *ml, enum dtmf_trigger_type trigger_
 	}
 	else {
 		// Trigger is already set. Do we want to delete it?
-		if (s->len == 0) {
+		if (!s || s->len == 0) {
 			// Shift down remaining items and adjust indexes
 			unsigned int idx = state - ml->dtmf_trigger_state;
 			for (unsigned int i = idx; i < ml->num_dtmf_triggers - 1; i++) {
@@ -305,7 +305,8 @@ void dtmf_trigger_set(struct call_monologue *ml, enum dtmf_trigger_type trigger_
 		// Replace existing trigger below
 	}
 
-	ilog(LOG_DEBUG, "Setting DTMF trigger '%s' (at idx %u) to '" STR_FORMAT "'",
+	ilog(LOG_DEBUG, "Setting %sDTMF trigger '%s' (at idx %u) to '" STR_FORMAT "'",
+			inactive ? "inactive " : "",
 			dtmf_trigger_types[trigger_type],
 			(unsigned int) (state - ml->dtmf_trigger_state), STR_FMT(s));
 
@@ -401,6 +402,9 @@ static bool dtmf_check_1_trigger(struct call_media *media, struct call_monologue
 {
 	struct dtmf_trigger_state *state = &ml->dtmf_trigger_state[i];
 	struct dtmf_trigger_action *action = &dtmf_trigger_actions[state->type];
+
+	if (state->inactive)
+		return false;
 
 	if (state->matched >= state->trigger.len) // is the trigger done already?
 		return false;

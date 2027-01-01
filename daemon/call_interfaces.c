@@ -718,6 +718,11 @@ static const char *call_offer_answer_ng(ng_command_ctx_t *ctx, const char *addr)
 
 	dequeue_sdp_fragments(from_ml);
 
+	// the write below is due: keep the call timer from writing it as well
+	// once the lock is released
+	if (rtpe_redis_write && !flags.no_redis_update)
+		atomic64_set_na(&call->last_redis_update_us, rtpe_now);
+
 	rwlock_unlock_w(&call->master_lock);
 
 	if (!flags.no_redis_update) {
@@ -1515,8 +1520,6 @@ static const char *media_block_match(call_t **call, struct call_monologue **mono
 static const char *medias_match(call_q *calls, medias_q *medias,
 		sdp_ng_flags *flags, ng_command_ctx_t *ctx)
 {
-	call_ng_process_flags_RETURN(flags, ctx);
-
 	if (!flags->call_id.s)
 		return "No call-id in message";
 
@@ -1536,6 +1539,7 @@ static const char *medias_match(call_q *calls, medias_q *medias,
 
 		// toggle lock and try again
 		rwlock_unlock_w(&rtpe_callhash_lock);
+		sched_yield();
 		rwlock_lock_w(&rtpe_callhash_lock);
 	}
 
@@ -2282,6 +2286,8 @@ const char *call_subscribe_request_ng(ng_command_ctx_t *ctx) {
 	parser_arg output = ctx->resp;
 	const ng_parser_t *parser = ctx->parser_ctx.parser;
 
+	call_ng_process_flags_RETURN(&flags, ctx);
+
 	/* get source monologue */
 	{
 		RWLOCK_W(&rtpe_callhash_lock);
@@ -2558,6 +2564,8 @@ const char *call_connect_ng(ng_command_ctx_t *ctx) {
 	g_auto(call_q) calls = TYPED_GQUEUE_INIT;
 	g_auto(medias_q) medias = TYPED_GQUEUE_INIT;
 	g_autoptr(call_t) call = NULL;
+
+	call_ng_process_flags_RETURN(&flags, ctx);
 
 	{
 		RWLOCK_W(&rtpe_callhash_lock);
